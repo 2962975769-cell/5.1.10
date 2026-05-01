@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-图表渲染器模块
-遵循单一职责原则：仅负责图表渲染，封装可选依赖
+图表渲染器模块（重构版）
+使用策略模式、资源管理器和抽象工厂模式
+
+设计模式：
+1. 策略模式：IChartRenderStrategy 定义渲染算法接口
+2. 工厂模式：ChartStrategyFactory、BackendFactory 创建对象
+3. 抽象工厂：IRenderBackend 抽象渲染后端
+4. 上下文管理器：MatplotlibResourceManager 确保资源释放
+5. Facade模式：ChartRenderer 作为统一接口
 """
 
 import os
@@ -11,18 +18,35 @@ import logging
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 from enum import Enum
+import weakref
+import gc
 
-from modules.report.config import report_config, ReportModuleConfig
+from modules.report.chart_config import (
+    ChartType,
+    ChartRenderConfig,
+    IChartRenderStrategy,
+    ChartStrategyFactory,
+    chart_strategy_factory,
+)
+from modules.report.chart_resources import (
+    MatplotlibResourceManager,
+    resource_manager,
+    ResourceGuard,
+    FigureResource,
+    TemporaryFile,
+)
+from modules.report.chart_backends import (
+    IRenderBackend,
+    BackendFactory,
+    backend_factory,
+    BackendType,
+    BackendInfo,
+    NullBackend,
+    is_matplotlib_available,
+)
 
 
 logger = logging.getLogger(__name__)
-
-
-class ChartType(Enum):
-    """图表类型枚举"""
-    CATEGORY = 'category'
-    EXPIRATION = 'expiration'
-    WASTE = 'waste'
 
 
 @dataclass
@@ -33,6 +57,8 @@ class ChartRenderResult:
     file_path: Optional[str] = None
     error_message: Optional[str] = None
     error_details: Optional[str] = None
+    backend_used: Optional[str] = None
+    strategy_used: Optional[str] = None
 
 
 @dataclass
@@ -43,6 +69,7 @@ class DependencyStatus:
     matplotlib_version: Optional[str] = None
     pandas_version: Optional[str] = None
     error_message: Optional[str] = None
+    available_backends: List[Tuple[str, BackendInfo]] = None
 
 
 class ChartDependencyError(Exception):
@@ -86,14 +113,22 @@ class ChartRenderError(Exception):
 
 class ChartRenderer:
     """
-    图表渲染器
-    单一职责：仅负责图表渲染，封装可选依赖，提供完善的错误处理
+    图表渲染器（重构版）
     
     设计原则：
-    1. 封装matplotlib导入，避免主逻辑受可选依赖影响
-    2. 提供清晰的依赖状态检查
-    3. 完善的异常处理，提供有价值的错误信息
-    4. 使用配置模块中的常量，避免硬编码
+    1. 开闭原则：通过策略模式扩展新图表类型
+    2. 单一职责：只负责协调渲染流程
+    3. 依赖倒置：依赖IRenderBackend和IChartRenderStrategy接口
+    4. 资源管理：使用上下文管理器确保资源释放
+    
+    使用方式：
+        renderer = ChartRenderer()
+        renderer.set_backend('Agg')  # 可选：设置渲染后端
+        result = renderer.render_chart(
+            chart_type=ChartType.CATEGORY,
+            data={'蔬菜': 5, '肉类': 3},
+            output_dir='/tmp'
+        )
     """
     
     _instance = None
@@ -104,27 +139,38 @@ class ChartRenderer:
             cls._instance._initialized = False
         return cls._instance
     
-    def __init__(self, config: Optional[ReportModuleConfig] = None):
+    def __init__(
+        self,
+        strategy_factory: Optional[ChartStrategyFactory] = None,
+        backend_factory: Optional[BackendFactory] = None,
+        resource_manager: Optional[MatplotlibResourceManager] = None,
+    ):
         """
         初始化图表渲染器
         
         Args:
-            config: 配置实例，可选，默认为全局配置
+            strategy_factory: 策略工厂（依赖注入，便于测试）
+            backend_factory: 后端工厂（依赖注入，便于测试）
+            resource_manager: 资源管理器（依赖注入，便于测试）
         """
         if self._initialized:
             return
         
-        self._config = config or report_config
-        self._chart_config = self._config.chart
-        self._color_config = self._config.colors
-        self._font_config = self._config.fonts
-        self._chart_type_config = self._config.chart_types
+        self._strategy_factory = strategy_factory or chart_strategy_factory
+        self._backend_factory = backend_factory or backend_factory
+        self._resource_manager = resource_manager or resource_manager
+        
+        self._backend: Optional[IRenderBackend] = None
+        self._backend_name: Optional[str] = None
         
         self._dependency_status = self._check_dependencies()
-        self._matplotlib_module = None
-        self._pyplot_module = None
+        self._last_errors: Dict[str, ChartRenderResult] = {}
+        
+        self._active_figures: weakref.WeakSet = weakref.WeakSet()
+        self._active_files: weakref.WeakSet = weakref.WeakSet()
         
         self._initialized = True
+        logger.info("ChartRenderer（重构版）初始化完成")
     
     def _check_dependencies(self) -> DependencyStatus:
         """
@@ -138,6 +184,7 @@ class ChartRenderer:
         matplotlib_version = None
         pandas_version = None
         error_message = None
+        available_backends = []
         
         try:
             import matplotlib
@@ -161,69 +208,59 @@ class ChartRenderer:
         except Exception as e:
             logger.warning(f"检查 pandas 时出错: {e}")
         
+        if has_matplotlib:
+            try:
+                available_backends = self._backend_factory.get_available_backends()
+            except Exception as e:
+                logger.warning(f"获取可用后端时出错: {e}")
+        
         return DependencyStatus(
             has_matplotlib=has_matplotlib,
             has_pandas=has_pandas,
             matplotlib_version=matplotlib_version,
             pandas_version=pandas_version,
             error_message=error_message,
+            available_backends=available_backends,
         )
     
-    def _lazy_import_matplotlib(self) -> Tuple:
+    def set_backend(self, backend_name: str, **init_kwargs) -> bool:
         """
-        延迟导入matplotlib
-        
-        Returns:
-            Tuple: (matplotlib模块, pyplot模块)
-        
-        Raises:
-            ChartDependencyError: 当matplotlib未安装时
-        """
-        if self._matplotlib_module is not None and self._pyplot_module is not None:
-            return self._matplotlib_module, self._pyplot_module
-        
-        if not self._dependency_status.has_matplotlib:
-            error_msg = (
-                "无法生成图表：缺少 matplotlib 依赖库。\n"
-                "请安装: pip install matplotlib\n"
-                f"错误详情: {self._dependency_status.error_message}"
-            )
-            logger.error(error_msg)
-            raise ChartDependencyError(error_msg, 'matplotlib')
-        
-        try:
-            import matplotlib
-            matplotlib.use('Agg')
-            
-            import matplotlib.pyplot as plt
-            
-            self._matplotlib_module = matplotlib
-            self._pyplot_module = plt
-            
-            logger.debug("matplotlib 延迟导入成功")
-            return matplotlib, plt
-            
-        except ImportError as e:
-            error_msg = f"导入 matplotlib 失败: {e}"
-            logger.error(error_msg, exc_info=True)
-            raise ChartDependencyError(error_msg, 'matplotlib') from e
-        except Exception as e:
-            error_msg = f"初始化 matplotlib 时发生意外错误: {e}"
-            logger.error(error_msg, exc_info=True)
-            raise ChartRenderError(error_msg, original_error=e) from e
-    
-    def _configure_matplotlib(self, plt, mpl):
-        """
-        配置matplotlib
+        设置渲染后端
         
         Args:
-            plt: pyplot模块
-            mpl: matplotlib模块
-        """
-        plt.rcParams['font.sans-serif'] = self._font_config.font_families
-        plt.rcParams['axes.unicode_minus'] = self._font_config.axes_unicode_minus
+            backend_name: 后端名称（'Agg', 'svg', 'pdf', 'ps'等）
+            **init_kwargs: 后端初始化参数
         
-        logger.debug("matplotlib 字体配置完成")
+        Returns:
+            bool: 是否设置成功
+        
+        示例：
+            renderer.set_backend('Agg')  # 栅格渲染，适合无GUI环境
+            renderer.set_backend('svg')  # 矢量渲染
+        """
+        try:
+            self._backend = self._backend_factory.get_backend(
+                backend_name,
+                auto_init=True,
+                **init_kwargs
+            )
+            self._backend_name = backend_name
+            logger.info(f"已设置渲染后端: {backend_name}")
+            return True
+        except Exception as e:
+            logger.error(f"设置后端失败: {e}")
+            return False
+    
+    def get_backend(self) -> IRenderBackend:
+        """
+        获取当前后端
+        
+        Returns:
+            IRenderBackend: 后端实例
+        """
+        if self._backend is None:
+            self.set_backend('Agg')
+        return self._backend
     
     def is_available(self) -> bool:
         """
@@ -243,6 +280,251 @@ class ChartRenderer:
         """
         return self._dependency_status
     
+    def get_available_backends(self) -> List[Tuple[str, BackendInfo]]:
+        """
+        获取所有可用的后端
+        
+        Returns:
+            List[Tuple[str, BackendInfo]]: 后端列表
+        """
+        if not self._dependency_status.available_backends:
+            return []
+        return self._dependency_status.available_backends
+    
+    def register_strategy(
+        self,
+        name: str,
+        strategy: IChartRenderStrategy,
+        is_default: bool = False,
+    ) -> bool:
+        """
+        注册新的渲染策略
+        
+        Args:
+            name: 策略名称
+            strategy: 策略实例（需实现IChartRenderStrategy）
+            is_default: 是否作为该类型的默认策略
+        
+        Returns:
+            bool: 是否注册成功
+        
+        新增图表类型时：
+        1. 创建新类实现IChartRenderStrategy接口
+        2. 调用此方法注册
+        无需修改核心渲染逻辑
+        """
+        try:
+            if is_default:
+                try:
+                    chart_type = ChartType(name)
+                    self._strategy_factory.register_strategy(chart_type, strategy)
+                except ValueError:
+                    pass
+            
+            self._strategy_factory.register_custom_strategy(name, strategy)
+            logger.info(f"已注册新渲染策略: {name}")
+            return True
+        except Exception as e:
+            logger.error(f"注册策略失败: {e}")
+            return False
+    
+    def render_chart(
+        self,
+        chart_type: str,
+        data: Any,
+        output_dir: Optional[str] = None,
+        strategy_override: Optional[IChartRenderStrategy] = None,
+        config_override: Optional[ChartRenderConfig] = None,
+    ) -> ChartRenderResult:
+        """
+        渲染图表（统一入口）
+        
+        Args:
+            chart_type: 图表类型（'category', 'expiration', 'waste'或自定义名称）
+            data: 图表数据
+            output_dir: 输出目录，默认为临时目录
+            strategy_override: 覆盖使用的策略（依赖注入）
+            config_override: 覆盖配置
+        
+        Returns:
+            ChartRenderResult: 渲染结果
+        
+        示例：
+            result = renderer.render_chart(
+                chart_type='category',
+                data={'蔬菜': 10, '肉类': 5},
+                output_dir='/tmp'
+            )
+        """
+        output_dir = output_dir or tempfile.gettempdir()
+        
+        strategy: Optional[IChartRenderStrategy] = None
+        strategy_name: str = chart_type
+        
+        with ResourceGuard() as guard:
+            try:
+                if strategy_override:
+                    strategy = strategy_override
+                    strategy_name = 'custom_override'
+                else:
+                    strategy = self._strategy_factory.get_strategy_by_name(chart_type)
+                    if strategy is None:
+                        error_msg = f"找不到图表类型 '{chart_type}' 的渲染策略"
+                        logger.error(error_msg)
+                        return ChartRenderResult(
+                            success=False,
+                            chart_type=chart_type,
+                            error_message=error_msg,
+                            error_details=f"可用策略: {self._strategy_factory.get_all_strategy_types()}",
+                        )
+                
+                valid, error_msg = strategy.validate_data(data)
+                if not valid:
+                    logger.error(f"数据验证失败: {error_msg}")
+                    return ChartRenderResult(
+                        success=False,
+                        chart_type=chart_type,
+                        error_message=error_msg,
+                        strategy_used=strategy_name,
+                    )
+                
+                if not self.is_available():
+                    error_msg = (
+                        "无法生成图表：缺少 matplotlib 依赖库。\n"
+                        "请安装: pip install matplotlib"
+                    )
+                    logger.error(error_msg)
+                    return ChartRenderResult(
+                        success=False,
+                        chart_type=chart_type,
+                        error_message=error_msg,
+                        error_details=self._dependency_status.error_message,
+                    )
+                
+                backend = self.get_backend()
+                config = config_override or strategy.config
+                
+                figsize = config.dimensions.figure_size
+                dpi = config.dimensions.dpi
+                
+                file_name = config.file.generate_filename(chart_type)
+                save_path = os.path.join(output_dir, file_name)
+                
+                logger.info(f"开始渲染图表: {chart_type}, 输出: {save_path}")
+                
+                render_success = False
+                figure = None
+                axes = None
+                
+                try:
+                    with self._resource_manager.manage_figure(
+                        figsize=figsize,
+                        dpi=dpi,
+                        backend=self._backend_name or 'Agg',
+                    ) as fig_res:
+                        figure = fig_res.figure
+                        self._active_figures.add(fig_res)
+                        
+                        nrows = 1
+                        ncols = 1
+                        if chart_type == ChartType.WASTE.value:
+                            ncols = 2
+                        
+                        if nrows == 1 and ncols == 1:
+                            ax = figure.add_subplot(111)
+                            axes = [ax]
+                        else:
+                            axes = []
+                            for i in range(nrows * ncols):
+                                ax = figure.add_subplot(nrows, ncols, i + 1)
+                                axes.append(ax)
+                        
+                        if len(axes) == 1:
+                            render_ax = axes[0]
+                        else:
+                            render_ax = axes
+                        
+                        render_success = strategy.render(
+                            data=data,
+                            figure=figure,
+                            ax=render_ax,
+                            config=config,
+                        )
+                        
+                        if render_success:
+                            save_success = backend.save_figure(
+                                figure=figure,
+                                file_path=save_path,
+                                **config.file.save_kwargs,
+                            )
+                            
+                            if save_success:
+                                logger.info(f"图表渲染成功: {save_path}")
+                                result = ChartRenderResult(
+                                    success=True,
+                                    chart_type=chart_type,
+                                    file_path=save_path,
+                                    backend_used=self._backend_name,
+                                    strategy_used=strategy_name,
+                                )
+                                self._last_errors[chart_type] = result
+                                return result
+                            else:
+                                error_msg = f"保存图表失败: {save_path}"
+                                logger.error(error_msg)
+                        else:
+                            error_msg = "渲染策略返回失败"
+                            logger.error(error_msg)
+                        
+                        return ChartRenderResult(
+                            success=False,
+                            chart_type=chart_type,
+                            error_message=error_msg,
+                            backend_used=self._backend_name,
+                            strategy_used=strategy_name,
+                        )
+                        
+                except Exception as render_e:
+                    error_msg = f"渲染过程中出错: {str(render_e)}"
+                    logger.error(error_msg, exc_info=True)
+                    return ChartRenderResult(
+                        success=False,
+                        chart_type=chart_type,
+                        error_message=error_msg,
+                        error_details=type(render_e).__name__,
+                        backend_used=self._backend_name,
+                        strategy_used=strategy_name,
+                    )
+                    
+            except ChartDependencyError as e:
+                logger.error(f"依赖错误: {e}")
+                return ChartRenderResult(
+                    success=False,
+                    chart_type=chart_type,
+                    error_message=str(e),
+                    error_details=f"缺少依赖: {e.missing_dependency}" if hasattr(e, 'missing_dependency') else None,
+                    strategy_used=strategy_name,
+                )
+            except ChartRenderError as e:
+                logger.error(f"渲染错误: {e}")
+                return ChartRenderResult(
+                    success=False,
+                    chart_type=chart_type,
+                    error_message=e.message,
+                    error_details=e.error_details,
+                    strategy_used=strategy_name,
+                )
+            except Exception as e:
+                error_msg = f"渲染图表时发生意外错误: {str(e)}"
+                logger.error(error_msg, exc_info=True)
+                return ChartRenderResult(
+                    success=False,
+                    chart_type=chart_type,
+                    error_message=error_msg,
+                    error_details=type(e).__name__,
+                    strategy_used=strategy_name,
+                )
+    
     def render_all_charts(
         self,
         category_distribution: Dict[str, int],
@@ -251,35 +533,35 @@ class ChartRenderer:
         output_dir: Optional[str] = None,
     ) -> Dict[str, ChartRenderResult]:
         """
-        渲染所有图表
+        渲染所有标准图表（保持向后兼容）
         
         Args:
             category_distribution: 类别分布数据
             expiration_timeline: 过期时间线数据
             waste_statistics: 浪费统计数据
-            output_dir: 输出目录，可选，默认为临时目录
+            output_dir: 输出目录
         
         Returns:
-            Dict[str, ChartRenderResult]: 图表类型到渲染结果的映射
+            Dict[str, ChartRenderResult]: 结果字典
         """
-        if output_dir is None:
-            output_dir = tempfile.gettempdir()
-        
         results = {}
         
-        results['category'] = self.render_category_chart(
-            category_distribution,
-            output_dir
+        results['category'] = self.render_chart(
+            chart_type='category',
+            data=category_distribution,
+            output_dir=output_dir,
         )
         
-        results['expiration'] = self.render_expiration_chart(
-            expiration_timeline,
-            output_dir
+        results['expiration'] = self.render_chart(
+            chart_type='expiration',
+            data=expiration_timeline,
+            output_dir=output_dir,
         )
         
-        results['waste'] = self.render_waste_chart(
-            waste_statistics,
-            output_dir
+        results['waste'] = self.render_chart(
+            chart_type='waste',
+            data=waste_statistics,
+            output_dir=output_dir,
         )
         
         return results
@@ -289,355 +571,40 @@ class ChartRenderer:
         data: Dict[str, int],
         output_dir: str,
     ) -> ChartRenderResult:
-        """
-        渲染类别分布图
-        
-        Args:
-            data: 类别分布数据 {类别名称: 数量}
-            output_dir: 输出目录
-        
-        Returns:
-            ChartRenderResult: 渲染结果
-        """
-        chart_type = ChartType.CATEGORY.value
-        file_name = self._chart_type_config.chart_types.get(chart_type, 'category_chart.png')
-        save_path = os.path.join(output_dir, file_name)
-        
-        try:
-            if not data:
-                return ChartRenderResult(
-                    success=False,
-                    chart_type=chart_type,
-                    error_message="类别分布数据为空，无法生成图表",
-                )
-            
-            mpl, plt = self._lazy_import_matplotlib()
-            self._configure_matplotlib(plt, mpl)
-            
-            categories = list(data.keys())
-            counts = list(data.values())
-            
-            fig, ax = plt.subplots(
-                figsize=self._chart_config.figure_size,
-                dpi=self._chart_config.dpi
-            )
-            
-            colors = plt.cm.Set3(range(len(categories)))
-            
-            bars = ax.barh(
-                categories,
-                counts,
-                color=colors,
-                edgecolor=self._chart_config.edge_color,
-                linewidth=self._chart_config.edge_linewidth
-            )
-            
-            for bar in bars:
-                width = bar.get_width()
-                ax.text(
-                    width + 0.1,
-                    bar.get_y() + bar.get_height() / 2,
-                    f'{int(width)}',
-                    va='center',
-                    fontsize=self._chart_config.annotation_font_size
-                )
-            
-            chart_titles = self._chart_type_config.chart_titles
-            chart_labels = self._chart_type_config.chart_labels
-            
-            ax.set_xlabel(
-                chart_labels.get('category', {}).get('x', '数量'),
-                fontsize=self._chart_config.axis_label_font_size
-            )
-            ax.set_ylabel(
-                chart_labels.get('category', {}).get('y', '类别'),
-                fontsize=self._chart_config.axis_label_font_size
-            )
-            ax.set_title(
-                chart_titles.get('category', '食品类别分布'),
-                fontsize=self._chart_config.title_font_size,
-                fontweight=self._font_config.title_font_weight,
-                pad=15
-            )
-            
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-            
-            plt.tight_layout()
-            plt.savefig(
-                save_path,
-                bbox_inches='tight',
-                facecolor=self._color_config.chart_facecolor
-            )
-            plt.close()
-            
-            logger.info(f"类别分布图生成成功: {save_path}")
-            
-            return ChartRenderResult(
-                success=True,
-                chart_type=chart_type,
-                file_path=save_path,
-            )
-            
-        except ChartDependencyError as e:
-            logger.error(f"类别分布图渲染依赖错误: {e}")
-            return ChartRenderResult(
-                success=False,
-                chart_type=chart_type,
-                error_message=str(e),
-                error_details=f"缺少依赖: {e.missing_dependency}" if hasattr(e, 'missing_dependency') else None,
-            )
-        except ChartRenderError as e:
-            logger.error(f"类别分布图渲染错误: {e}")
-            return ChartRenderResult(
-                success=False,
-                chart_type=chart_type,
-                error_message=e.message,
-                error_details=e.error_details,
-            )
-        except Exception as e:
-            error_msg = f"生成类别分布图时发生意外错误: {str(e)}"
-            logger.error(error_msg, exc_info=True)
-            return ChartRenderResult(
-                success=False,
-                chart_type=chart_type,
-                error_message=error_msg,
-                error_details=type(e).__name__,
-            )
+        """渲染类别分布图（保持向后兼容）"""
+        return self.render_chart(
+            chart_type='category',
+            data=data,
+            output_dir=output_dir,
+        )
     
     def render_expiration_chart(
         self,
         timeline: List[Dict[str, Any]],
         output_dir: str,
     ) -> ChartRenderResult:
-        """
-        渲染过期时间线图
-        
-        Args:
-            timeline: 时间线数据列表
-            output_dir: 输出目录
-        
-        Returns:
-            ChartRenderResult: 渲染结果
-        """
-        chart_type = ChartType.EXPIRATION.value
-        file_name = self._chart_type_config.chart_types.get(chart_type, 'expiration_chart.png')
-        save_path = os.path.join(output_dir, file_name)
-        
-        try:
-            if not timeline:
-                return ChartRenderResult(
-                    success=False,
-                    chart_type=chart_type,
-                    error_message="过期时间线数据为空，无法生成图表",
-                )
-            
-            mpl, plt = self._lazy_import_matplotlib()
-            self._configure_matplotlib(plt, mpl)
-            
-            labels = [item.get('label', f'区间{i}') for i, item in enumerate(timeline)]
-            counts = [item.get('count', 0) for item in timeline]
-            
-            colors = self._color_config.expiration_colors
-            
-            fig, ax = plt.subplots(
-                figsize=self._chart_config.bar_figure_size,
-                dpi=self._chart_config.dpi
-            )
-            
-            bars = ax.bar(
-                labels,
-                counts,
-                color=colors[:len(labels)] if len(labels) <= len(colors) else colors,
-                edgecolor=self._chart_config.edge_color,
-                linewidth=self._chart_config.edge_linewidth
-            )
-            
-            for i, bar in enumerate(bars):
-                height = bar.get_height()
-                ax.text(
-                    bar.get_x() + bar.get_width() / 2,
-                    height + 0.2,
-                    f'{int(height)}',
-                    ha='center',
-                    fontsize=self._chart_config.annotation_font_size
-                )
-            
-            chart_titles = self._chart_type_config.chart_titles
-            chart_labels = self._chart_type_config.chart_labels
-            
-            ax.set_ylabel(
-                chart_labels.get('expiration', {}).get('y', '数量'),
-                fontsize=self._chart_config.axis_label_font_size
-            )
-            ax.set_title(
-                chart_titles.get('expiration', '保质期时间分布'),
-                fontsize=self._chart_config.title_font_size,
-                fontweight=self._font_config.title_font_weight,
-                pad=15
-            )
-            
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-            
-            plt.xticks(rotation=45, ha='right')
-            plt.tight_layout()
-            plt.savefig(
-                save_path,
-                bbox_inches='tight',
-                facecolor=self._color_config.chart_facecolor
-            )
-            plt.close()
-            
-            logger.info(f"过期时间线图生成成功: {save_path}")
-            
-            return ChartRenderResult(
-                success=True,
-                chart_type=chart_type,
-                file_path=save_path,
-            )
-            
-        except ChartDependencyError as e:
-            logger.error(f"过期时间线图渲染依赖错误: {e}")
-            return ChartRenderResult(
-                success=False,
-                chart_type=chart_type,
-                error_message=str(e),
-                error_details=f"缺少依赖: {e.missing_dependency}" if hasattr(e, 'missing_dependency') else None,
-            )
-        except Exception as e:
-            error_msg = f"生成过期时间线图时发生意外错误: {str(e)}"
-            logger.error(error_msg, exc_info=True)
-            return ChartRenderResult(
-                success=False,
-                chart_type=chart_type,
-                error_message=error_msg,
-                error_details=type(e).__name__,
-            )
+        """渲染过期时间线图（保持向后兼容）"""
+        return self.render_chart(
+            chart_type='expiration',
+            data=timeline,
+            output_dir=output_dir,
+        )
     
     def render_waste_chart(
         self,
         waste_stats: Dict[str, Any],
         output_dir: str,
     ) -> ChartRenderResult:
-        """
-        渲染浪费统计图
-        
-        Args:
-            waste_stats: 浪费统计数据
-            output_dir: 输出目录
-        
-        Returns:
-            ChartRenderResult: 渲染结果
-        """
-        chart_type = ChartType.WASTE.value
-        file_name = self._chart_type_config.chart_types.get(chart_type, 'waste_chart.png')
-        save_path = os.path.join(output_dir, file_name)
-        
-        try:
-            if not waste_stats:
-                return ChartRenderResult(
-                    success=False,
-                    chart_type=chart_type,
-                    error_message="浪费统计数据为空，无法生成图表",
-                )
-            
-            mpl, plt = self._lazy_import_matplotlib()
-            self._configure_matplotlib(plt, mpl)
-            
-            total_count = waste_stats.get('total_count', 0)
-            wasted_count = waste_stats.get('wasted_count', 0)
-            total_value = waste_stats.get('total_value', 0)
-            wasted_value = waste_stats.get('wasted_value', 0)
-            
-            consumed = total_count - wasted_count
-            wasted = wasted_count
-            
-            consumed_value = total_value - wasted_value
-            
-            fig, (ax1, ax2) = plt.subplots(
-                1, 2,
-                figsize=self._chart_config.pie_figure_size,
-                dpi=self._chart_config.dpi
-            )
-            
-            waste_colors = self._color_config.waste_colors
-            chart_titles = self._chart_type_config.chart_titles
-            chart_labels = self._chart_type_config.chart_labels
-            
-            labels1 = chart_labels.get('waste', {}).get('count_labels', ['已食用', '浪费'])
-            sizes1 = [consumed, wasted]
-            colors1 = waste_colors.get('count', ['#4CAF50', '#FF6B6B'])
-            
-            wedges1, texts1, autotexts1 = ax1.pie(
-                sizes1,
-                labels=labels1,
-                colors=colors1,
-                autopct='%1.1f%%',
-                startangle=90,
-                textprops={'fontsize': self._chart_config.font_size}
-            )
-            ax1.set_title(
-                chart_titles.get('waste_count', '食品消耗分布（按数量）'),
-                fontsize=self._chart_config.title_font_size - 1,
-                fontweight=self._font_config.title_font_weight,
-                pad=15
-            )
-            ax1.axis('equal')
-            
-            labels2 = chart_labels.get('waste', {}).get('value_labels', ['已食用价值', '浪费价值'])
-            sizes2 = [consumed_value, wasted_value]
-            colors2 = waste_colors.get('value', ['#2196F3', '#FF9800'])
-            
-            wedges2, texts2, autotexts2 = ax2.pie(
-                sizes2,
-                labels=labels2,
-                colors=colors2,
-                autopct='%1.1f%%',
-                startangle=90,
-                textprops={'fontsize': self._chart_config.font_size}
-            )
-            ax2.set_title(
-                chart_titles.get('waste_value', '食品消耗分布（按价值）'),
-                fontsize=self._chart_config.title_font_size - 1,
-                fontweight=self._font_config.title_font_weight,
-                pad=15
-            )
-            ax2.axis('equal')
-            
-            plt.tight_layout()
-            plt.savefig(
-                save_path,
-                bbox_inches='tight',
-                facecolor=self._color_config.chart_facecolor
-            )
-            plt.close()
-            
-            logger.info(f"浪费统计图生成成功: {save_path}")
-            
-            return ChartRenderResult(
-                success=True,
-                chart_type=chart_type,
-                file_path=save_path,
-            )
-            
-        except ChartDependencyError as e:
-            logger.error(f"浪费统计图渲染依赖错误: {e}")
-            return ChartRenderResult(
-                success=False,
-                chart_type=chart_type,
-                error_message=str(e),
-                error_details=f"缺少依赖: {e.missing_dependency}" if hasattr(e, 'missing_dependency') else None,
-            )
-        except Exception as e:
-            error_msg = f"生成浪费统计图时发生意外错误: {str(e)}"
-            logger.error(error_msg, exc_info=True)
-            return ChartRenderResult(
-                success=False,
-                chart_type=chart_type,
-                error_message=error_msg,
-                error_details=type(e).__name__,
-            )
+        """渲染浪费统计图（保持向后兼容）"""
+        return self.render_chart(
+            chart_type='waste',
+            data=waste_stats,
+            output_dir=output_dir,
+        )
+    
+    def get_last_errors(self) -> Dict[str, ChartRenderResult]:
+        """获取最近的错误"""
+        return self._last_errors.copy()
     
     def get_error_help_message(self, result: ChartRenderResult) -> str:
         """
@@ -657,13 +624,80 @@ class ChartRenderer:
         if result.error_details:
             help_parts.append(f"详情: {result.error_details}")
         
-        if 'matplotlib' in (result.error_message or ''):
+        if result.backend_used:
+            help_parts.append(f"使用后端: {result.backend_used}")
+        
+        if result.strategy_used:
+            help_parts.append(f"使用策略: {result.strategy_used}")
+        
+        if 'matplotlib' in (result.error_message or '') or \
+           '缺少' in (result.error_message or '') or \
+           '依赖' in (result.error_message or ''):
             help_parts.append("\n解决方案:")
             help_parts.append("  1. 安装 matplotlib: pip install matplotlib")
             help_parts.append("  2. 对于中文显示问题，确保系统有中文字体")
-            help_parts.append("  3. 或使用文本报告替代图表功能")
+            help_parts.append("  3. 无GUI环境下使用 'Agg' 后端")
+            help_parts.append("  4. 或使用文本报告替代图表功能")
+        
+        if '策略' in (result.error_message or ''):
+            help_parts.append("\n可用图表类型:")
+            for chart_type in ChartType:
+                if chart_type != ChartType.CUSTOM:
+                    help_parts.append(f"  - {chart_type.value}")
         
         return "\n".join(help_parts)
+    
+    def cleanup(self):
+        """清理所有资源"""
+        logger.info("清理ChartRenderer资源")
+        
+        for fig_res in list(self._active_figures):
+            try:
+                fig_res.close()
+            except Exception:
+                pass
+        self._active_figures.clear()
+        
+        for temp_file in list(self._active_files):
+            try:
+                temp_file.cleanup()
+            except Exception:
+                pass
+        self._active_files.clear()
+        
+        if self._backend:
+            try:
+                self._backend.cleanup()
+            except Exception:
+                pass
+            self._backend = None
+        
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        
+        logger.info("ChartRenderer资源清理完成")
+    
+    def __del__(self):
+        """析构函数，确保资源清理"""
+        self.cleanup()
+    
+    def get_resource_stats(self) -> Dict[str, Any]:
+        """
+        获取资源统计
+        
+        Returns:
+            Dict[str, Any]: 统计信息
+        """
+        resource_stats = self._resource_manager.get_active_resources_count()
+        return {
+            **resource_stats,
+            'renderer_active_figures': len(self._active_figures),
+            'renderer_active_files': len(self._active_files),
+            'current_backend': self._backend_name,
+            'is_available': self.is_available(),
+        }
 
 
 chart_renderer = ChartRenderer()
