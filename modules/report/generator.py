@@ -1,20 +1,58 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-可视化报告生成模块
+报告生成器模块 - Facade模式
+协调计算器和渲染器，提供统一的报告生成接口
+
+重构说明：
+1. 原有的 ReportGenerator 拆分为：
+   - ReportCalculator: 负责数据统计计算
+   - ChartRenderer: 负责图表渲染
+   - TextRenderer: 负责文本报告生成
+   
+2. 当前的 ReportGenerator 作为 Facade，协调各子系统
+
+3. 所有硬编码配置已提取到 config.py
+
+4. 依赖管理已封装在 ChartRenderer 中
 """
 
-from datetime import date, datetime, timedelta
-from typing import List, Dict, Any, Optional, Tuple
+from datetime import date, timedelta
+from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
-from collections import defaultdict
-import os
-import tempfile
+import logging
+
+from models.food_item import FoodStatus
+from modules.report.config import report_config, ReportModuleConfig
+from modules.report.calculator import (
+    ReportCalculator,
+    ReportCalculationError,
+    report_calculator,
+)
+from modules.report.chart_renderer import (
+    ChartRenderer,
+    ChartRenderResult,
+    ChartDependencyError,
+    ChartRenderError,
+    chart_renderer,
+)
+from modules.report.text_renderer import (
+    TextRenderer,
+    TextRenderResult,
+    ReportTextError,
+    text_renderer,
+)
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
 class ReportData:
-    """报告数据"""
+    """
+    报告数据类
+    保持与原有API兼容
+    """
     period_start: date
     period_end: date
     total_items: int
@@ -30,248 +68,205 @@ class ReportData:
     recommendations: List[str]
 
 
+class ReportGenerationError(Exception):
+    """
+    报告生成错误
+    聚合所有子系统的错误信息
+    """
+    
+    def __init__(
+        self,
+        message: str,
+        phase: Optional[str] = None,
+        original_errors: Optional[List[Exception]] = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.phase = phase
+        self.original_errors = original_errors or []
+    
+    def __str__(self):
+        parts = [self.message]
+        if self.phase:
+            parts.append(f"(阶段: {self.phase})")
+        if self.original_errors:
+            parts.append(f"\n原始错误: {[str(e) for e in self.original_errors]}")
+        return " ".join(parts)
+
+
 class ReportGenerator:
-    """报告生成器"""
+    """
+    报告生成器 - Facade模式
     
-    def __init__(self):
-        self._has_matplotlib = False
-        self._has_pandas = False
-        self._check_dependencies()
+    职责：
+    1. 协调各子系统（Calculator, ChartRenderer, TextRenderer）
+    2. 提供统一的API接口，保持向后兼容
+    3. 处理错误聚合和日志记录
     
-    def _check_dependencies(self):
-        """检查依赖库"""
-        try:
-            import matplotlib
-            matplotlib.use('Agg')
-            self._has_matplotlib = True
-        except ImportError:
-            self._has_matplotlib = False
+    设计原则：
+    - 单一职责：仅负责协调，不直接实现具体功能
+    - 依赖倒置：依赖抽象，具体实现由子系统处理
+    - 开放封闭：通过子系统扩展功能，无需修改Facade
+    """
+    
+    def __init__(
+        self,
+        config: Optional[ReportModuleConfig] = None,
+        calculator: Optional[ReportCalculator] = None,
+        chart_renderer: Optional[ChartRenderer] = None,
+        text_renderer: Optional[TextRenderer] = None,
+    ):
+        """
+        初始化报告生成器
         
-        try:
-            import pandas as pd
-            self._has_pandas = True
-        except ImportError:
-            self._has_pandas = False
+        Args:
+            config: 配置实例
+            calculator: 计算器实例（可选，用于依赖注入）
+            chart_renderer: 图表渲染器实例（可选，用于依赖注入）
+            text_renderer: 文本渲染器实例（可选，用于依赖注入）
+        """
+        self._config = config or report_config
+        self._calc_config = self._config.calculation
+        
+        self._calculator = calculator or report_calculator
+        self._chart_renderer = chart_renderer or chart_renderer
+        self._text_renderer = text_renderer or text_renderer
+        
+        logger.info("ReportGenerator (Facade模式) 初始化完成")
     
     def generate_report(
         self,
         food_items: List,
-        period_days: int = 30,
+        period_days: int = None,
     ) -> ReportData:
         """
         生成报告数据
+        保持与原有API兼容
         
         Args:
             food_items: 食品项目列表
-            period_days: 统计周期天数
+            period_days: 统计周期天数，默认为配置中的值
         
         Returns:
-            ReportData: 报告数据
+            ReportData: 报告数据对象
+        
+        Raises:
+            ReportGenerationError: 当报告生成失败时
         """
-        from models.food_item import FoodStatus
+        if period_days is None:
+            period_days = self._calc_config.default_period_days
         
-        period_end = date.today()
-        period_start = period_end - timedelta(days=period_days)
-        
-        active_items = [item for item in food_items if item.status == FoodStatus.ACTIVE]
-        expired_items = [item for item in food_items if item.is_expired and item.status == FoodStatus.ACTIVE]
-        consumed_items = [item for item in food_items if item.status == FoodStatus.CONSUMED]
-        discarded_items = [item for item in food_items if item.status == FoodStatus.DISCARDED]
-        
-        category_distribution = defaultdict(int)
-        for item in active_items:
-            category_distribution[item.category.value] += 1
-        
-        storage_distribution = defaultdict(int)
-        for item in active_items:
-            storage_distribution[item.storage_condition] += 1
-        
-        expiration_timeline = self._build_expiration_timeline(active_items)
-        
-        waste_statistics = self._calculate_waste_statistics(
-            food_items, period_start, period_end
-        )
-        
-        spending_summary = self._calculate_spending(food_items, period_start, period_end)
-        
-        recommendations = self._generate_recommendations(
-            active_items, expired_items, category_distribution
-        )
-        
-        return ReportData(
-            period_start=period_start,
-            period_end=period_end,
-            total_items=len(food_items),
-            active_items=len(active_items),
-            expired_items=len(expired_items),
-            consumed_items=len(consumed_items),
-            discarded_items=len(discarded_items),
-            category_distribution=dict(category_distribution),
-            storage_distribution=dict(storage_distribution),
-            expiration_timeline=expiration_timeline,
-            waste_statistics=waste_statistics,
-            spending_summary=spending_summary,
-            recommendations=recommendations,
-        )
-    
-    def _build_expiration_timeline(self, active_items: List) -> List[Dict[str, Any]]:
-        """构建过期时间线"""
-        today = date.today()
-        timeline = []
-        
-        intervals = [
-            {'label': '已过期', 'min_days': -999, 'max_days': -1},
-            {'label': '1天内', 'min_days': 0, 'max_days': 1},
-            {'label': '2-3天', 'min_days': 2, 'max_days': 3},
-            {'label': '4-7天', 'min_days': 4, 'max_days': 7},
-            {'label': '8-14天', 'min_days': 8, 'max_days': 14},
-            {'label': '15-30天', 'min_days': 15, 'max_days': 30},
-            {'label': '30天以上', 'min_days': 31, 'max_days': 999},
-        ]
-        
-        for interval in intervals:
-            count = 0
-            items = []
-            for item in active_items:
-                days = item.days_remaining
-                if interval['min_days'] <= days <= interval['max_days']:
-                    count += 1
-                    items.append({
-                        'name': item.name,
-                        'days_remaining': days,
-                        'expiry_date': item.expiry_date.isoformat(),
-                    })
+        try:
+            logger.info(f"开始生成报告，统计周期: {period_days} 天")
             
-            timeline.append({
-                'label': interval['label'],
-                'count': count,
-                'items': items,
-            })
-        
-        return timeline
-    
-    def _calculate_waste_statistics(
-        self,
-        food_items: List,
-        period_start: date,
-        period_end: date,
-    ) -> Dict[str, Any]:
-        """计算浪费统计"""
-        from models.food_item import FoodStatus
-        
-        total_count = 0
-        wasted_count = 0
-        wasted_value = 0.0
-        total_value = 0.0
-        
-        for item in food_items:
-            if item.purchase_date and period_start <= item.purchase_date <= period_end:
-                total_count += 1
-                if item.price:
-                    total_value += item.price
+            period_end = date.today()
+            period_start = period_end - timedelta(days=period_days)
             
-            if item.status in [FoodStatus.DISCARDED, FoodStatus.EXPIRED]:
-                if item.purchase_date and period_start <= item.purchase_date <= period_end:
-                    wasted_count += 1
-                    if item.price:
-                        wasted_value += item.price
-        
-        waste_rate = 0.0
-        if total_count > 0:
-            waste_rate = wasted_count / total_count
-        
-        value_waste_rate = 0.0
-        if total_value > 0:
-            value_waste_rate = wasted_value / total_value
-        
-        return {
-            'total_count': total_count,
-            'wasted_count': wasted_count,
-            'total_value': round(total_value, 2),
-            'wasted_value': round(wasted_value, 2),
-            'waste_rate': round(waste_rate, 4),
-            'value_waste_rate': round(value_waste_rate, 4),
-            'wasted_percentage': round(waste_rate * 100, 1),
-            'value_wasted_percentage': round(value_waste_rate * 100, 1),
-        }
-    
-    def _calculate_spending(
-        self,
-        food_items: List,
-        period_start: date,
-        period_end: date,
-    ) -> Dict[str, Any]:
-        """计算消费统计"""
-        total_spending = 0.0
-        item_count = 0
-        category_spending = defaultdict(float)
-        
-        for item in food_items:
-            if item.purchase_date and period_start <= item.purchase_date <= period_end:
-                if item.price:
-                    total_spending += item.price
-                    item_count += 1
-                    category_spending[item.category.value] += item.price
-        
-        avg_price = 0.0
-        if item_count > 0:
-            avg_price = total_spending / item_count
-        
-        weekly_spending = 0.0
-        weekly_start = period_end - timedelta(days=7)
-        for item in food_items:
-            if item.purchase_date and weekly_start <= item.purchase_date <= period_end:
-                if item.price:
-                    weekly_spending += item.price
-        
-        return {
-            'total_spending': round(total_spending, 2),
-            'item_count': item_count,
-            'avg_price': round(avg_price, 2),
-            'weekly_spending': round(weekly_spending, 2),
-            'category_spending': dict(category_spending),
-        }
-    
-    def _generate_recommendations(
-        self,
-        active_items: List,
-        expired_items: List,
-        category_distribution: Dict[str, int],
-    ) -> List[str]:
-        """生成建议"""
-        recommendations = []
-        
-        if expired_items:
-            recommendations.append(
-                f"当前有 {len(expired_items)} 件食品已过期，建议及时清理并检查储存条件。"
-            )
-        
-        urgent_items = [item for item in active_items if 0 <= item.days_remaining <= 3]
-        if urgent_items:
-            names = "、".join([item.name for item in urgent_items[:3]])
-            recommendations.append(
-                f"有 {len(urgent_items)} 件食品即将过期（{names}等），建议优先食用或用于烹饪。"
-            )
-        
-        high_risk_categories = ['肉类', '海鲜', '乳制品']
-        for cat in high_risk_categories:
-            if category_distribution.get(cat, 0) > 3:
-                recommendations.append(
-                    f"{cat}类食品库存较多（{category_distribution[cat]}件），请注意冷藏/冷冻储存，避免变质浪费。"
+            active_items = [
+                item for item in food_items
+                if hasattr(item, 'status') and item.status == FoodStatus.ACTIVE
+            ]
+            
+            expired_items = [
+                item for item in food_items
+                if hasattr(item, 'is_expired') and item.is_expired
+                and hasattr(item, 'status') and item.status == FoodStatus.ACTIVE
+            ]
+            
+            consumed_items = [
+                item for item in food_items
+                if hasattr(item, 'status') and item.status == FoodStatus.CONSUMED
+            ]
+            
+            discarded_items = [
+                item for item in food_items
+                if hasattr(item, 'status') and item.status == FoodStatus.DISCARDED
+            ]
+            
+            try:
+                category_distribution, storage_distribution = self._calculator.calculate_distributions(
+                    active_items
                 )
-        
-        total_active = len(active_items)
-        if total_active > 20:
-            recommendations.append(
-                f"当前库存较多（{total_active}件），建议减少采购频率，按需购买以避免浪费。"
+            except ReportCalculationError as e:
+                logger.error(f"计算分布失败: {e}")
+                category_distribution = {}
+                storage_distribution = {}
+            
+            try:
+                timeline_items = self._calculator.build_expiration_timeline(active_items)
+                expiration_timeline = [item.to_dict() for item in timeline_items]
+            except ReportCalculationError as e:
+                logger.error(f"构建过期时间线失败: {e}")
+                expiration_timeline = []
+            
+            try:
+                waste_stats = self._calculator.calculate_waste_statistics(
+                    food_items, period_start, period_end
+                )
+                waste_statistics = waste_stats.to_dict()
+            except ReportCalculationError as e:
+                logger.error(f"计算浪费统计失败: {e}")
+                waste_statistics = {
+                    'total_count': 0,
+                    'wasted_count': 0,
+                    'total_value': 0.0,
+                    'wasted_value': 0.0,
+                    'waste_rate': 0.0,
+                    'value_waste_rate': 0.0,
+                    'wasted_percentage': 0.0,
+                    'value_wasted_percentage': 0.0,
+                }
+            
+            try:
+                spending = self._calculator.calculate_spending_summary(
+                    food_items, period_start, period_end
+                )
+                spending_summary = spending.to_dict()
+            except ReportCalculationError as e:
+                logger.error(f"计算消费统计失败: {e}")
+                spending_summary = {
+                    'total_spending': 0.0,
+                    'item_count': 0,
+                    'avg_price': 0.0,
+                    'weekly_spending': 0.0,
+                    'category_spending': {},
+                }
+            
+            try:
+                recommendations = self._calculator.generate_recommendations(
+                    active_items, expired_items, category_distribution
+                )
+            except ReportCalculationError as e:
+                logger.error(f"生成建议失败: {e}")
+                recommendations = ["报告生成过程中发生部分错误，请检查日志"]
+            
+            report_data = ReportData(
+                period_start=period_start,
+                period_end=period_end,
+                total_items=len(food_items),
+                active_items=len(active_items),
+                expired_items=len(expired_items),
+                consumed_items=len(consumed_items),
+                discarded_items=len(discarded_items),
+                category_distribution=category_distribution,
+                storage_distribution=storage_distribution,
+                expiration_timeline=expiration_timeline,
+                waste_statistics=waste_statistics,
+                spending_summary=spending_summary,
+                recommendations=recommendations,
             )
-        
-        if not recommendations:
-            recommendations.append(
-                "当前食品管理状况良好，继续保持定期检查和合理储存的习惯。"
-            )
-        
-        return recommendations
+            
+            logger.info("报告数据生成成功")
+            return report_data
+            
+        except Exception as e:
+            error_msg = f"生成报告失败: {str(e)}"
+            logger.error(error_msg, exc_info=True)
+            raise ReportGenerationError(
+                error_msg,
+                phase='数据计算',
+                original_errors=[e]
+            ) from e
     
     def generate_charts(
         self,
@@ -280,237 +275,145 @@ class ReportGenerator:
     ) -> Dict[str, str]:
         """
         生成图表
+        保持与原有API兼容
         
         Args:
             report_data: 报告数据
             output_dir: 输出目录
         
         Returns:
-            图表文件路径字典
+            Dict[str, str]: 图表类型到文件路径的映射
+                注意：与原有API不同，失败时返回空字典而非静默失败，
+                但提供详细的错误信息
         """
-        if not self._has_matplotlib:
+        try:
+            logger.info("开始生成图表")
+            
+            if not self._chart_renderer.is_available():
+                logger.warning("图表渲染不可用（缺少matplotlib依赖）")
+                self._last_chart_errors = [
+                    "缺少 matplotlib 依赖库",
+                    "请安装: pip install matplotlib",
+                    "或使用文本报告替代"
+                ]
+                return {}
+            
+            results = self._chart_renderer.render_all_charts(
+                category_distribution=report_data.category_distribution,
+                expiration_timeline=report_data.expiration_timeline,
+                waste_statistics=report_data.waste_statistics,
+                output_dir=output_dir,
+            )
+            
+            chart_paths = {}
+            errors = []
+            
+            for chart_type, result in results.items():
+                if result.success and result.file_path:
+                    chart_paths[chart_type] = result.file_path
+                    logger.info(f"图表生成成功: {chart_type} -> {result.file_path}")
+                else:
+                    error_msg = self._chart_renderer.get_error_help_message(result)
+                    logger.warning(f"图表生成失败: {chart_type} - {result.error_message}")
+                    errors.append(f"[{chart_type}] {error_msg}")
+            
+            if errors:
+                self._last_chart_errors = errors
+                logger.warning(f"部分图表生成失败: {len(errors)} 个")
+            else:
+                self._last_chart_errors = []
+                logger.info(f"全部图表生成成功: {len(chart_paths)} 个")
+            
+            return chart_paths
+            
+        except Exception as e:
+            error_msg = f"生成图表时发生意外错误: {str(e)}"
+            logger.error(error_msg, exc_info=True)
+            self._last_chart_errors = [error_msg]
             return {}
-        
-        import matplotlib
-        matplotlib.use('Agg')
-        import matplotlib.pyplot as plt
-        from matplotlib.patches import Wedge
-        
-        if output_dir is None:
-            output_dir = tempfile.gettempdir()
-        
-        chart_paths = {}
-        
-        try:
-            category_path = os.path.join(output_dir, 'category_chart.png')
-            self._create_category_chart(
-                report_data.category_distribution,
-                category_path
-            )
-            chart_paths['category'] = category_path
-        except Exception:
-            pass
-        
-        try:
-            expiration_path = os.path.join(output_dir, 'expiration_chart.png')
-            self._create_expiration_chart(
-                report_data.expiration_timeline,
-                expiration_path
-            )
-            chart_paths['expiration'] = expiration_path
-        except Exception:
-            pass
-        
-        try:
-            waste_path = os.path.join(output_dir, 'waste_chart.png')
-            self._create_waste_chart(
-                report_data.waste_statistics,
-                waste_path
-            )
-            chart_paths['waste'] = waste_path
-        except Exception:
-            pass
-        
-        return chart_paths
     
-    def _create_category_chart(self, data: Dict[str, int], save_path: str):
-        """创建类别分布图"""
-        import matplotlib.pyplot as plt
-        import matplotlib as mpl
+    def get_last_chart_errors(self) -> List[str]:
+        """
+        获取上次图表生成的错误信息
         
-        plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
-        plt.rcParams['axes.unicode_minus'] = False
-        
-        fig, ax = plt.subplots(figsize=(8, 6), dpi=100)
-        
-        categories = list(data.keys())
-        counts = list(data.values())
-        
-        colors = plt.cm.Set3(range(len(categories)))
-        
-        bars = ax.barh(categories, counts, color=colors, edgecolor='white', linewidth=1)
-        
-        for bar in bars:
-            width = bar.get_width()
-            ax.text(width + 0.1, bar.get_y() + bar.get_height()/2,
-                    f'{int(width)}',
-                    va='center', fontsize=10)
-        
-        ax.set_xlabel('数量', fontsize=11)
-        ax.set_ylabel('类别', fontsize=11)
-        ax.set_title('食品类别分布', fontsize=13, fontweight='bold', pad=15)
-        
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-        
-        plt.tight_layout()
-        plt.savefig(save_path, bbox_inches='tight', facecolor='white')
-        plt.close()
-    
-    def _create_expiration_chart(self, timeline: List[Dict], save_path: str):
-        """创建过期时间线图"""
-        import matplotlib.pyplot as plt
-        
-        plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
-        plt.rcParams['axes.unicode_minus'] = False
-        
-        fig, ax = plt.subplots(figsize=(10, 6), dpi=100)
-        
-        labels = [item['label'] for item in timeline]
-        counts = [item['count'] for item in timeline]
-        
-        colors = ['#FF4444', '#FF6B6B', '#FFA500', '#FFD700', '#90EE90', '#87CEEB', '#9370DB']
-        
-        bars = ax.bar(labels, counts, color=colors, edgecolor='white', linewidth=1)
-        
-        for bar, color in zip(bars, colors):
-            height = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width()/2, height + 0.2,
-                    f'{int(height)}',
-                    ha='center', fontsize=10)
-        
-        ax.set_ylabel('数量', fontsize=11)
-        ax.set_title('保质期时间分布', fontsize=13, fontweight='bold', pad=15)
-        
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-        
-        plt.xticks(rotation=45, ha='right')
-        plt.tight_layout()
-        plt.savefig(save_path, bbox_inches='tight', facecolor='white')
-        plt.close()
-    
-    def _create_waste_chart(self, waste_stats: Dict[str, Any], save_path: str):
-        """创建浪费统计图"""
-        import matplotlib.pyplot as plt
-        
-        plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS']
-        plt.rcParams['axes.unicode_minus'] = False
-        
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5), dpi=100)
-        
-        consumed = waste_stats['total_count'] - waste_stats['wasted_count']
-        wasted = waste_stats['wasted_count']
-        
-        labels1 = ['已食用', '浪费']
-        sizes1 = [consumed, wasted]
-        colors1 = ['#4CAF50', '#FF6B6B']
-        
-        wedges1, texts1, autotexts1 = ax1.pie(
-            sizes1, labels=labels1, colors=colors1,
-            autopct='%1.1f%%', startangle=90,
-            textprops={'fontsize': 10}
-        )
-        ax1.set_title('食品消耗分布（按数量）', fontsize=12, fontweight='bold', pad=15)
-        ax1.axis('equal')
-        
-        total_value = waste_stats['total_value']
-        wasted_value = waste_stats['wasted_value']
-        consumed_value = total_value - wasted_value
-        
-        labels2 = ['已食用价值', '浪费价值']
-        sizes2 = [consumed_value, wasted_value]
-        colors2 = ['#2196F3', '#FF9800']
-        
-        wedges2, texts2, autotexts2 = ax2.pie(
-            sizes2, labels=labels2, colors=colors2,
-            autopct='%1.1f%%', startangle=90,
-            textprops={'fontsize': 10}
-        )
-        ax2.set_title('食品消耗分布（按价值）', fontsize=12, fontweight='bold', pad=15)
-        ax2.axis('equal')
-        
-        plt.tight_layout()
-        plt.savefig(save_path, bbox_inches='tight', facecolor='white')
-        plt.close()
+        Returns:
+            List[str]: 错误信息列表
+        """
+        return getattr(self, '_last_chart_errors', [])
     
     def export_report_text(self, report_data: ReportData) -> str:
-        """导出文本格式报告"""
-        lines = []
-        lines.append("=" * 60)
-        lines.append("  智能临期食品管家 - 消费分析报告")
-        lines.append("=" * 60)
-        lines.append("")
+        """
+        导出文本格式报告
+        保持与原有API兼容
         
-        lines.append(f"【统计周期】 {report_data.period_start} 至 {report_data.period_end}")
-        lines.append("")
+        Args:
+            report_data: 报告数据
         
-        lines.append("-" * 60)
-        lines.append("一、库存概览")
-        lines.append("-" * 60)
-        lines.append(f"  总食品数量: {report_data.total_items} 件")
-        lines.append(f"  当前库存: {report_data.active_items} 件")
-        lines.append(f"  已过期: {report_data.expired_items} 件")
-        lines.append(f"  已食用: {report_data.consumed_items} 件")
-        lines.append(f"  已丢弃: {report_data.discarded_items} 件")
-        lines.append("")
+        Returns:
+            str: 报告文本内容
+        """
+        try:
+            logger.info("开始渲染文本报告")
+            
+            result = self._text_renderer.render_report(report_data)
+            
+            if result.success and result.content:
+                logger.info("文本报告渲染成功")
+                return result.content
+            else:
+                error_msg = result.error_message or "文本报告渲染失败"
+                logger.error(error_msg)
+                return f"报告渲染失败: {error_msg}"
+                
+        except Exception as e:
+            error_msg = f"渲染文本报告时发生意外错误: {str(e)}"
+            logger.error(error_msg, exc_info=True)
+            return error_msg
+    
+    def is_chart_available(self) -> bool:
+        """
+        检查图表功能是否可用
         
-        lines.append("-" * 60)
-        lines.append("二、类别分布")
-        lines.append("-" * 60)
-        for category, count in report_data.category_distribution.items():
-            lines.append(f"  {category}: {count} 件")
-        lines.append("")
+        Returns:
+            bool: True表示可用
+        """
+        return self._chart_renderer.is_available()
+    
+    def get_dependency_status(self):
+        """
+        获取依赖状态
         
-        lines.append("-" * 60)
-        lines.append("三、保质期时间分布")
-        lines.append("-" * 60)
-        for item in report_data.expiration_timeline:
-            if item['count'] > 0:
-                lines.append(f"  {item['label']}: {item['count']} 件")
-        lines.append("")
+        Returns:
+            DependencyStatus: 依赖状态对象
+        """
+        return self._chart_renderer.get_dependency_status()
+    
+    def get_calculator(self) -> ReportCalculator:
+        """
+        获取计算器实例
         
-        lines.append("-" * 60)
-        lines.append("四、浪费统计")
-        lines.append("-" * 60)
-        waste = report_data.waste_statistics
-        lines.append(f"  期间购入: {waste['total_count']} 件，价值 ¥{waste['total_value']}")
-        lines.append(f"  浪费数量: {waste['wasted_count']} 件 ({waste['wasted_percentage']}%)")
-        lines.append(f"  浪费价值: ¥{waste['wasted_value']} ({waste['value_wasted_percentage']}%)")
-        lines.append("")
+        Returns:
+            ReportCalculator: 计算器实例
+        """
+        return self._calculator
+    
+    def get_chart_renderer(self) -> ChartRenderer:
+        """
+        获取图表渲染器实例
         
-        lines.append("-" * 60)
-        lines.append("五、消费分析")
-        lines.append("-" * 60)
-        spending = report_data.spending_summary
-        lines.append(f"  期间总支出: ¥{spending['total_spending']}")
-        lines.append(f"  购买商品数: {spending['item_count']} 件")
-        lines.append(f"  平均单价: ¥{spending['avg_price']}")
-        lines.append(f"  本周支出: ¥{spending['weekly_spending']}")
-        lines.append("")
+        Returns:
+            ChartRenderer: 图表渲染器实例
+        """
+        return self._chart_renderer
+    
+    def get_text_renderer(self) -> TextRenderer:
+        """
+        获取文本渲染器实例
         
-        lines.append("-" * 60)
-        lines.append("六、建议")
-        lines.append("-" * 60)
-        for i, rec in enumerate(report_data.recommendations, 1):
-            lines.append(f"  {i}. {rec}")
-        lines.append("")
-        
-        lines.append("=" * 60)
-        lines.append(f"报告生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        lines.append("=" * 60)
-        
-        return "\n".join(lines)
+        Returns:
+            TextRenderer: 文本渲染器实例
+        """
+        return self._text_renderer
 
 
 report_generator = ReportGenerator()
