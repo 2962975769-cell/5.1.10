@@ -1,0 +1,23 @@
+# 智能临期食品管家 - 依赖包
+
+# GUI框架
+PyQt5>=5.15.0
+
+# 图像处理（可选，用于OCR）
+Pillow>=8.0.0
+opencv-python>=4.5.0
+
+# OCR识别（可选）
+pytesseract>=0.3.8
+easyocr>=1.4.0
+
+# 数据可视化（可选，用于报告图表）
+matplotlib>=3.3.0
+pandas>=1.2.0
+
+# 系统通知（可选）
+win10toast>=0.9
+plyer>=2.0.0
+
+# 开发和测试（可选）
+pytest>=6.0.0
